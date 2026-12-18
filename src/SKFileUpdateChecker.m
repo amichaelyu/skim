@@ -44,6 +44,7 @@
 #import "NSUserDefaultsController_SKExtensions.h"
 #import "NSString_SKExtensions.h"
 #import "NSError_SKExtensions.h"
+#include <sys/stat.h>
 
 #define PATH_KEY @"path"
 
@@ -51,7 +52,11 @@ static char SKFileUpdateCheckerObservationContext;
 
 static BOOL canUpdateFromURL(NSURL *fileURL);
 
-@interface SKFileUpdateChecker ()
+@interface SKFileUpdateChecker () {
+    // the file as it was just before we reverted from it, see -reset
+    struct stat statBeforeRevert;
+    BOOL hasStatBeforeRevert;
+}
 @property (nonatomic, readonly) NSURL *fileURL;
 - (void)fileUpdated;
 - (void)noteFileUpdated;
@@ -87,6 +92,7 @@ static BOOL canUpdateFromURL(NSURL *fileURL);
 
 - (void)terminate {
     [self stop];
+    [NSObject cancelPreviousPerformRequestsWithTarget:self selector:@selector(noteFileUpdated) object:nil];
     @try { [document removeObserver:self forKeyPath:@"fileURL" context:&SKFileUpdateCheckerObservationContext]; }
     @catch (id) {}
     document = nil;
@@ -128,6 +134,22 @@ static BOOL canUpdateFromURL(NSURL *fileURL);
         if (fucFlags.enabled && [[NSUserDefaults standardUserDefaults] boolForKey:SKAutoCheckFileUpdateKey]) {
             
             int fd = open([[fileURL path] fileSystemRepresentation], O_EVTONLY);
+            
+            // Writes that came in while we reverted went to the source we just cancelled, so they
+            // are lost, e.g. the next LaTeX pass finishing during the reload. Check for them here.
+            if (hasStatBeforeRevert) {
+                struct stat sb;
+                if (fd < 0) {
+                    // deleted during the revert, wait for the replacement like after a delete event
+                    [self noteFileRemoved];
+                } else if (fstat(fd, &sb) == 0 &&
+                           (sb.st_ino != statBeforeRevert.st_ino || sb.st_size != statBeforeRevert.st_size ||
+                            sb.st_mtimespec.tv_sec != statBeforeRevert.st_mtimespec.tv_sec || sb.st_mtimespec.tv_nsec != statBeforeRevert.st_mtimespec.tv_nsec)) {
+                    // handle it after the current revert has finished
+                    [NSObject cancelPreviousPerformRequestsWithTarget:self selector:@selector(noteFileUpdated) object:nil];
+                    [self performSelector:@selector(noteFileUpdated) withObject:nil afterDelay:0.0];
+                }
+            }
             
             if (fd >= 0) {
                 dispatch_queue_t queue = dispatch_get_main_queue();
@@ -171,8 +193,12 @@ enum { SKFileUpdateOptionYes=NSAlertFirstButtonReturn, SKFileUpdateOptionNo=NSAl
         if ([document interactionMode] == SKPresentationMode)
             [document setInteractionMode:SKNormalMode];
         
+        // remember the file before reading it, so -reset can tell whether it changed again meanwhile
+        hasStatBeforeRevert = stat([[[self fileURL] path] fileSystemRepresentation], &statBeforeRevert) == 0;
+        
         NSError *error = nil;
         BOOL didRevert = [document revertToContentsOfURL:[document fileURL] ofType:[document fileType] error:&error];
+        hasStatBeforeRevert = NO;
         if (didRevert == NO && error != nil && [error isUserCancelledError] == NO)
             [document presentError:error modalForWindow:[document windowForSheet] delegate:nil didPresentSelector:NULL contextInfo:NULL];
         
