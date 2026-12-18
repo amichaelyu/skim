@@ -223,8 +223,11 @@ static NSArray *mergedSnapshotSetups(NSArray *setups1, NSArray *setups2);
 @property (nonatomic, nullable, strong) NSView *reloadOverlayView;
 // Removes the overlay as soon as the user scrolls, zooms, clicks or types, so they never act on a still picture.
 @property (nonatomic, nullable, strong) id reloadOverlayEventMonitor;
+// Counts the pictures drawn off the main thread, so a picture for an older view position is dropped.
+@property (nonatomic) NSUInteger reloadOverlayGeneration;
 - (nullable id)pictureOfVisiblePages;
 - (void)showReloadOverlay;
+- (void)updateReloadOverlayPicture;
 - (void)scheduleHideReloadOverlay;
 - (void)removeReloadOverlay;
 
@@ -1354,12 +1357,9 @@ static NSString *SKReloadOverlayFadeKey = @"SKReloadOverlayFade";
     undoGroupOldPropertiesPerNote = nil;
     
     if ([self reloadOverlayView]) {
-        // show the new pages right away, drawn by us, until PDFKit has drawn them itself
+        // show the new pages, drawn by us off the main thread, until PDFKit has drawn them itself
         [pdfView layoutDocumentView];
-        id picture = [self pictureOfVisiblePages];
-        if (picture)
-            [[[self reloadOverlayView] layer] setContents:picture];
-        [self scheduleHideReloadOverlay];
+        [self updateReloadOverlayPicture];
     }
 }
 
@@ -1367,32 +1367,22 @@ static NSString *SKReloadOverlayFadeKey = @"SKReloadOverlayFade";
 
 // Draws the pages visible in pdfView ourselves. Capturing the view does not work:
 // PDFKit draws pages into tiled layers that -cacheDisplayInRect: does not see.
-- (nullable id)pictureOfVisiblePages {
+// Everything read from pdfView is read here, on the main thread; the returned block
+// only draws, so it can run on any thread, as Skim's thumbnails do.
+- (nullable id (^)(void))reloadOverlayPictureMaker {
     NSRect bounds = [pdfView bounds];
     CGFloat scale = [[pdfView window] backingScaleFactor] ?: 2.0;
     size_t width = (size_t)ceil(NSWidth(bounds) * scale), height = (size_t)ceil(NSHeight(bounds) * scale);
     if (width == 0 || height == 0)
         return nil;
-    CGColorSpaceRef colorSpace = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
-    CGContextRef context = CGBitmapContextCreate(NULL, width, height, 8, 0, colorSpace, (CGBitmapInfo)kCGImageAlphaPremultipliedFirst | kCGBitmapByteOrder32Host);
-    CGColorSpaceRelease(colorSpace);
-    if (context == NULL)
-        return nil;
-    CGContextScaleCTM(context, scale, scale);
-    // bitmap contexts are unflipped; map pdfView coordinates onto them
-    if ([pdfView isFlipped]) {
-        CGContextTranslateCTM(context, 0.0, NSHeight(bounds));
-        CGContextScaleCTM(context, 1.0, -1.0);
-    }
-    CGContextTranslateCTM(context, -NSMinX(bounds), -NSMinY(bounds));
-    
-    NSGraphicsContext *nsContext = [NSGraphicsContext graphicsContextWithCGContext:context flipped:[pdfView isFlipped]];
-    [NSGraphicsContext saveGraphicsState];
-    [NSGraphicsContext setCurrentContext:nsContext];
-    
-    // only the pages are drawn: pdfView's own background shows through around them
-    
+    BOOL flipped = [pdfView isFlipped];
     PDFDisplayBox box = [pdfView displayBox];
+    // keeps the pages' document alive while the block draws them
+    PDFDocument *document = [pdfView document];
+    NSMutableArray *pages = [NSMutableArray array];
+    NSMutableArray *pageRects = [NSMutableArray array];
+    NSMutableArray *pageScales = [NSMutableArray array];
+    
     for (PDFPage *page in [pdfView visiblePages]) {
         NSRect pageRect = [pdfView convertRect:[page boundsForBox:box] fromPage:page];
         if (NSIntersectsRect(pageRect, bounds) == NO)
@@ -1402,27 +1392,70 @@ static NSString *SKReloadOverlayFadeKey = @"SKReloadOverlayFade";
         CGFloat pageWidth = rotated ? NSHeight(boxRect) : NSWidth(boxRect);
         if (pageWidth <= 0.0)
             continue;
-        [[NSColor whiteColor] setFill];
-        NSRectFill(pageRect);
-        CGContextSaveGState(context);
-        CGContextClipToRect(context, NSRectToCGRect(pageRect));
-        // -drawWithBox:toContext: draws in unflipped page space at the box's size, rotation applied
-        if ([pdfView isFlipped]) {
-            CGContextTranslateCTM(context, NSMinX(pageRect), NSMaxY(pageRect));
-            CGContextScaleCTM(context, 1.0, -1.0);
-        } else {
-            CGContextTranslateCTM(context, NSMinX(pageRect), NSMinY(pageRect));
-        }
-        CGFloat pageScale = NSWidth(pageRect) / pageWidth;
-        CGContextScaleCTM(context, pageScale, pageScale);
-        [page drawWithBox:box toContext:context];
-        CGContextRestoreGState(context);
+        [pages addObject:page];
+        [pageRects addObject:[NSValue valueWithRect:pageRect]];
+        [pageScales addObject:@(NSWidth(pageRect) / pageWidth)];
     }
     
-    [NSGraphicsContext restoreGraphicsState];
-    CGImageRef image = CGBitmapContextCreateImage(context);
-    CGContextRelease(context);
-    return CFBridgingRelease(image);
+    return ^id{
+        (void)document;
+        CGColorSpaceRef colorSpace = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
+        CGContextRef context = CGBitmapContextCreate(NULL, width, height, 8, 0, colorSpace, (CGBitmapInfo)kCGImageAlphaPremultipliedFirst | kCGBitmapByteOrder32Host);
+        CGColorSpaceRelease(colorSpace);
+        if (context == NULL)
+            return nil;
+        CGContextScaleCTM(context, scale, scale);
+        // bitmap contexts are unflipped; map pdfView coordinates onto them
+        if (flipped) {
+            CGContextTranslateCTM(context, 0.0, NSHeight(bounds));
+            CGContextScaleCTM(context, 1.0, -1.0);
+        }
+        CGContextTranslateCTM(context, -NSMinX(bounds), -NSMinY(bounds));
+        
+        NSGraphicsContext *nsContext = [NSGraphicsContext graphicsContextWithCGContext:context flipped:flipped];
+        [NSGraphicsContext saveGraphicsState];
+        [NSGraphicsContext setCurrentContext:nsContext];
+        
+        // only the pages are drawn: pdfView's own background shows through around them
+        
+        [pages enumerateObjectsUsingBlock:^(PDFPage *page, NSUInteger i, BOOL *stop) {
+            NSRect pageRect = [[pageRects objectAtIndex:i] rectValue];
+            CGFloat pageScale = [[pageScales objectAtIndex:i] doubleValue];
+            [[NSColor whiteColor] setFill];
+            NSRectFill(pageRect);
+            CGContextSaveGState(context);
+            CGContextClipToRect(context, NSRectToCGRect(pageRect));
+            // -drawWithBox:toContext: draws in unflipped page space at the box's size, rotation applied
+            if (flipped) {
+                CGContextTranslateCTM(context, NSMinX(pageRect), NSMaxY(pageRect));
+                CGContextScaleCTM(context, 1.0, -1.0);
+            } else {
+                CGContextTranslateCTM(context, NSMinX(pageRect), NSMinY(pageRect));
+            }
+            CGContextScaleCTM(context, pageScale, pageScale);
+            [page drawWithBox:box toContext:context];
+            CGContextRestoreGState(context);
+        }];
+        
+        [NSGraphicsContext restoreGraphicsState];
+        CGImageRef image = CGBitmapContextCreateImage(context);
+        CGContextRelease(context);
+        return CFBridgingRelease(image);
+    };
+}
+
+- (nullable id)pictureOfVisiblePages {
+    id (^pictureMaker)(void) = [self reloadOverlayPictureMaker];
+    return pictureMaker ? pictureMaker() : nil;
+}
+
++ (dispatch_queue_t)reloadOverlayQueue {
+    static dispatch_queue_t queue = nil;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        queue = dispatch_queue_create("net.sourceforge.skim-app.skim.reloadoverlay", dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INITIATED, 0));
+    });
+    return queue;
 }
 
 - (NSClipView *)reloadOverlayClipView {
@@ -1433,27 +1466,64 @@ static NSString *SKReloadOverlayFadeKey = @"SKReloadOverlayFade";
     [[NSNotificationCenter defaultCenter] removeObserver:self name:NSViewBoundsDidChangeNotification object:[self reloadOverlayClipView]];
 }
 
+- (void)startTrackingReloadOverlayBounds {
+    NSClipView *clipView = [self reloadOverlayClipView];
+    if (clipView) {
+        [self stopTrackingReloadOverlayBounds];
+        [[NSNotificationCenter defaultCenter] addObserver:self selector:@selector(handleReloadOverlayBoundsChanged:)
+                                                     name:NSViewBoundsDidChangeNotification object:clipView];
+    }
+}
+
+// Draws the picture for where pdfView is now, off the main thread, then gives PDFKit time to
+// draw there too. Until it arrives the current picture stays up. A picture still being drawn
+// for an earlier position is dropped.
+- (void)updateReloadOverlayPicture {
+    NSView *overlay = [self reloadOverlayView];
+    if (overlay == nil)
+        return;
+    id (^pictureMaker)(void) = [self reloadOverlayPictureMaker];
+    if (pictureMaker == nil) {
+        [self removeReloadOverlay];
+        return;
+    }
+    [self startTrackingReloadOverlayBounds];
+    [NSObject cancelPreviousPerformRequestsWithTarget:self selector:@selector(hideReloadOverlay:) object:overlay];
+    NSUInteger generation = [self reloadOverlayGeneration] + 1;
+    [self setReloadOverlayGeneration:generation];
+    __weak SKMainWindowController *weakSelf = self;
+    dispatch_async([[self class] reloadOverlayQueue], ^{
+        id picture = pictureMaker();
+        dispatch_async(dispatch_get_main_queue(), ^{
+            SKMainWindowController *strongSelf = weakSelf;
+            if (strongSelf == nil || overlay != [strongSelf reloadOverlayView] || generation != [strongSelf reloadOverlayGeneration])
+                return;
+            if (picture)
+                [[overlay layer] setContents:picture];
+            [strongSelf scheduleHideReloadOverlay];
+        });
+    });
+}
+
 // The view moved without the user, e.g. a forward search (displayline) right after the reload:
-// redraw the picture where the view now is and give PDFKit time to draw there too.
+// redraw the picture where the view now is. A forward search moves the view more than once in a
+// row, so draw once, for where it ends up.
 - (void)handleReloadOverlayBoundsChanged:(NSNotification *)notification {
     NSView *overlay = [self reloadOverlayView];
     if (overlay == nil)
         return;
-    id picture = [self pictureOfVisiblePages];
-    if (picture == nil) {
-        [self removeReloadOverlay];
-        return;
-    }
-    [[overlay layer] setContents:picture];
     [NSObject cancelPreviousPerformRequestsWithTarget:self selector:@selector(hideReloadOverlay:) object:overlay];
-    [self scheduleHideReloadOverlay];
+    [self performSelectorOnce:@selector(updateReloadOverlayPicture) afterDelay:0.0];
 }
 
 - (void)showReloadOverlay {
     // a reload while the previous one is still covered: keep the current picture up
     if ([self reloadOverlayView]) {
-        // the view jumps around while the document is swapped; don't redraw for that
+        // the view jumps around while the document is swapped; don't redraw for that,
+        // and drop any picture of the previous document still being drawn
         [self stopTrackingReloadOverlayBounds];
+        [NSObject cancelPreviousPerformRequestsWithTarget:self selector:@selector(updateReloadOverlayPicture) object:nil];
+        [self setReloadOverlayGeneration:[self reloadOverlayGeneration] + 1];
         [NSObject cancelPreviousPerformRequestsWithTarget:self selector:@selector(hideReloadOverlay:) object:[self reloadOverlayView]];
         [[[self reloadOverlayView] layer] removeAllAnimations];
         [[self reloadOverlayView] setAlphaValue:1.0];
@@ -1487,12 +1557,7 @@ static NSString *SKReloadOverlayFadeKey = @"SKReloadOverlayFade";
     NSView *overlay = [self reloadOverlayView];
     if (overlay == nil)
         return;
-    NSClipView *clipView = [self reloadOverlayClipView];
-    if (clipView) {
-        [self stopTrackingReloadOverlayBounds];
-        [[NSNotificationCenter defaultCenter] addObserver:self selector:@selector(handleReloadOverlayBoundsChanged:)
-                                                     name:NSViewBoundsDidChangeNotification object:clipView];
-    }
+    [self startTrackingReloadOverlayBounds];
     NSUserDefaults *sud = [NSUserDefaults standardUserDefaults];
     NSTimeInterval delay = [sud objectForKey:SKReloadOverlayDurationKey] ? [sud doubleForKey:SKReloadOverlayDurationKey] : 0.5;
     [self performSelector:@selector(hideReloadOverlay:) withObject:overlay afterDelay:fmax(delay, 0.0)];
@@ -1500,6 +1565,7 @@ static NSString *SKReloadOverlayFadeKey = @"SKReloadOverlayFade";
 
 - (void)stopReloadOverlayTracking {
     [self stopTrackingReloadOverlayBounds];
+    [NSObject cancelPreviousPerformRequestsWithTarget:self selector:@selector(updateReloadOverlayPicture) object:nil];
     if ([self reloadOverlayEventMonitor]) {
         [NSEvent removeMonitor:[self reloadOverlayEventMonitor]];
         [self setReloadOverlayEventMonitor:nil];
