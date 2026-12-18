@@ -119,12 +119,32 @@ static BOOL canUpdateFromURL(NSURL *fileURL);
     }
 }
 
-- (void)startTimerCheckingFileReplacement {
+// A replacement usually comes right away, e.g. from a save that writes a new file over the old one.
+// After a minute without one, poll less often, so a file that is gone does not keep waking us up.
+#define FAST_REPLACEMENT_CHECK_INTERVAL 2.0
+#define FAST_REPLACEMENT_CHECK_COUNT 30
+#define SLOW_REPLACEMENT_CHECK_INTERVAL 10.0
+
+- (void)startTimerCheckingFileReplacementWithInterval:(NSTimeInterval)interval {
     __weak SKFileUpdateChecker *weakSelf = self;
-    fileUpdateTimer = [[NSTimer alloc] initWithFireDate:[NSDate dateWithTimeIntervalSinceNow:0.1] interval:2.0 repeats:YES block:^(NSTimer *timer){
-        [weakSelf checkForFileReplacement];
+    __block NSUInteger checkCount = 0;
+    BOOL isFast = interval < SLOW_REPLACEMENT_CHECK_INTERVAL;
+    fileUpdateTimer = [[NSTimer alloc] initWithFireDate:[NSDate dateWithTimeIntervalSinceNow:isFast ? 0.1 : interval] interval:interval repeats:YES block:^(NSTimer *timer){
+        SKFileUpdateChecker *strongSelf = weakSelf;
+        [strongSelf checkForFileReplacement];
+        // a replacement stops this timer
+        if (isFast && ++checkCount >= FAST_REPLACEMENT_CHECK_COUNT && strongSelf && strongSelf->fileUpdateTimer == timer) {
+            [timer invalidate];
+            [strongSelf startTimerCheckingFileReplacementWithInterval:SLOW_REPLACEMENT_CHECK_INTERVAL];
+        }
     }];
+    // let the system batch these wakeups with others
+    [fileUpdateTimer setTolerance:0.25 * interval];
     [[NSRunLoop currentRunLoop] addTimer:fileUpdateTimer forMode:NSDefaultRunLoopMode];
+}
+
+- (void)startTimerCheckingFileReplacement {
+    [self startTimerCheckingFileReplacementWithInterval:FAST_REPLACEMENT_CHECK_INTERVAL];
 }
 
 - (void)reset {
