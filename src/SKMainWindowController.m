@@ -231,6 +231,10 @@ static NSArray *mergedSnapshotSetups(NSArray *setups1, NSArray *setups2);
 - (void)scheduleHideReloadOverlay;
 - (void)removeReloadOverlay;
 
+// Search matches waiting to be highlighted together, see -addPendingSearchHighlights.
+@property (nonatomic, nullable, strong) NSMutableArray<PDFSelection *> *pendingSearchHighlights;
+- (void)addPendingSearchHighlights;
+
 @end
 
 // A view that only shows a picture and lets every event through to the view below.
@@ -1239,6 +1243,7 @@ static NSString *SKReloadOverlayFadeKey = @"SKReloadOverlayFade";
         // these will be invalid. If needed, they will be restored for the new document
         [self setSearchResults:nil];
         [self setGroupedSearchResults:nil];
+        [self setPendingSearchHighlights:nil];
         [self removeAllObjectsFromNotes];
         [self setThumbnails:@[]];
         [self clearWidgets];
@@ -2385,15 +2390,27 @@ static NSString *SKReloadOverlayFadeKey = @"SKReloadOverlayFade";
         [groupedSearchResults setValue:[NSNumber numberWithUnsignedInteger:[result count]] forKey:@"maxCount"];
     
     if (mwcFlags.highlightAllSearchResults) {
-        NSMutableArray *highlights = [NSMutableArray arrayWithArray:[pdfView highlightedSelections]];
         instance = [instance copy];
         [instance setColor:[NSColor findHighlightColor]];
-        [highlights addObject:instance];
-        [pdfView setHighlightedSelections:highlights];
+        if ([self pendingSearchHighlights] == nil)
+            [self setPendingSearchHighlights:[NSMutableArray array]];
+        [[self pendingSearchHighlights] addObject:instance];
     }
 }
 
+// Highlighting each match as it is found copies all earlier highlights and redraws the view for
+// every match, which is quadratic for a common word. Add the matches once per searched page instead.
+- (void)addPendingSearchHighlights {
+    NSArray *pending = [self pendingSearchHighlights];
+    if ([pending count] == 0)
+        return;
+    NSArray *highlights = [pdfView highlightedSelections];
+    [pdfView setHighlightedSelections:[highlights count] ? [highlights arrayByAddingObjectsFromArray:pending] : [pending copy]];
+    [self setPendingSearchHighlights:nil];
+}
+
 - (void)documentDidBeginDocumentFind:(NSNotification *)note {
+    [self setPendingSearchHighlights:nil];
     [[findController navigationButton] setEnabled:NO];
     [[findController findField] setEnabled:NO];
     NSArray *results = @[[NSMutableDictionary dictionaryWithObjectsAndKeys:[NSLocalizedString(@"Searching", @"Message in search table header") stringByAppendingEllipsis], LABEL_KEY, @(NSNotFound), SKGroupedSearchResultCountKey, @-1, SKGroupedSearchResultPageIndexKey, nil]];
@@ -2410,6 +2427,7 @@ static NSString *SKReloadOverlayFadeKey = @"SKReloadOverlayFade";
 }
 
 - (void)documentDidEndDocumentFind:(NSNotification *)note {
+    [self addPendingSearchHighlights];
     [[findController navigationButton] setEnabled:YES];
     [[findController findField] setEnabled:YES];
     NSString *header = nil;
@@ -2430,6 +2448,8 @@ static NSString *SKReloadOverlayFadeKey = @"SKReloadOverlayFade";
 
 - (void)documentDidEndPageFind:(NSNotification *)note {
     NSUInteger pageIndex = [[[note userInfo] objectForKey:@"PDFDocumentPageIndex"] unsignedIntValue];
+    
+    [self addPendingSearchHighlights];
     
     if ([statusBar progressIndicatorStyle] == SKProgressIndicatorStyleDeterminate)
         [[statusBar progressIndicator] setDoubleValue:pageIndex + 1.0];

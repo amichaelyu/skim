@@ -126,6 +126,8 @@
 
 - (void)rotatePageAtIndex:(NSUInteger)idx by:(NSInteger)rotation;
 
+- (void)setPendingSearchHighlights:(NSMutableArray<PDFSelection *> *)highlights;
+
 @end
 
 @interface SKMainWindowController (UIPrivate)
@@ -1150,6 +1152,8 @@
         return;
     mwcFlags.highlightAllSearchResults = [sender tag];
     [[NSUserDefaults standardUserDefaults] setBool:mwcFlags.highlightAllSearchResults forKey:SKHighlightAllSearchResultsKey];
+    // the matches found so far are all highlighted below, or none are
+    [self setPendingSearchHighlights:nil];
     NSArray *results = nil;
     if (mwcFlags.highlightAllSearchResults) {
         results = [searchResults count] ? [searchResults subarrayWithRange:NSMakeRange(1, [searchResults count] - 1)] : nil;
